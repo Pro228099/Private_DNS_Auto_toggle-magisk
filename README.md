@@ -122,3 +122,4 @@ SHELL_BIN=mksh sh tests/all.sh
 ## Лицензия
 
 MIT — см. [LICENSE](LICENSE).
+(полностью сгенерировано ии)
