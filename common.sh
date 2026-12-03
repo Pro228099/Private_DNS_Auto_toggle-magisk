@@ -19,6 +19,7 @@ FLAG_FILE="${FLAG_FILE:-/data/adb/private_dns_auto_toggle.vpn}"
 PID_FILE="${PID_FILE:-/data/adb/private_dns_auto_toggle.pid}"
 SUP_PID_FILE="${SUP_PID_FILE:-/data/adb/private_dns_auto_toggle.supervisor.pid}"
 SUP_LOCK_DIR="${SUP_LOCK_DIR:-/data/adb/private_dns_auto_toggle.supervisor.lock}"
+RECONCILE_LOCK_DIR="${RECONCILE_LOCK_DIR:-/data/adb/private_dns_auto_toggle.reconcile.lock}"
 SAFETY_PID_FILE="${SAFETY_PID_FILE:-/data/adb/private_dns_auto_toggle.safety.pid}"
 IFACE_PID_FILE="${IFACE_PID_FILE:-/data/adb/private_dns_auto_toggle.iface.pid}"
 LOGCAT_PID_FILE="${LOGCAT_PID_FILE:-/data/adb/private_dns_auto_toggle.logcat.pid}"
@@ -34,6 +35,7 @@ LOG_FILE="${LOG_FILE:-/data/adb/private_dns_auto_toggle.log}"
 [ -x /system/bin/sleep ] && SLEEP_BIN=/system/bin/sleep
 [ -x /system/bin/mkfifo ] && MKFIFO_BIN=/system/bin/mkfifo
 [ -x /system/bin/setsid ] && SETSID_BIN=/system/bin/setsid
+[ -x /system/bin/timeout ] && TIMEOUT_BIN=/system/bin/timeout
 [ -x /system/bin/sh ] && SHELL_PATH=/system/bin/sh
 SETTINGS_BIN="${SETTINGS_BIN:-settings}"
 GETPROP_BIN="${GETPROP_BIN:-getprop}"
@@ -42,6 +44,7 @@ LOGCAT_BIN="${LOGCAT_BIN:-logcat}"
 SLEEP_BIN="${SLEEP_BIN:-sleep}"
 MKFIFO_BIN="${MKFIFO_BIN:-mkfifo}"
 SETSID_BIN="${SETSID_BIN:-setsid}"
+TIMEOUT_BIN="${TIMEOUT_BIN:-timeout}"
 SHELL_PATH="${SHELL_PATH:-/system/bin/sh}"
 SYSFS_NET="${SYSFS_NET:-/sys/class/net}"
 NETDEV_FILE="${NETDEV_FILE:-/proc/net/dev}"
@@ -53,11 +56,14 @@ LAST_TRANSPORTS=""
 INTERVAL=5
 POLL_INTERVAL=5
 POLL_INTERVAL_ACTIVE=3
+POLL_FULL_INTERVAL=10
 IFACE_WATCH=1
 SUPERVISOR_INTERVAL=5
 CHECK_INTERVAL=10
 SETTLE=1
 EVENT_WAIT=3
+DUMPSYS_TIMEOUT=5
+LOG_MAX_BYTES=262144
 EVENT_MODE=true
 AUTO_START=true
 RESTORE_ON_EXIT=true
@@ -67,7 +73,22 @@ DRY_RUN=false
 
 log_msg() {
     [ "$LOG" = true ] || return 0
+    if [ "${LOG_MAX_BYTES:-0}" -gt 0 ] 2>/dev/null && [ -f "$LOG_FILE" ]; then
+        [ "$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)" -gt "$LOG_MAX_BYTES" ] \
+            && mv -f "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null
+    fi
     echo "$(date '+%Y-%m-%d %H:%M:%S') $1" >> "$LOG_FILE"
+}
+
+# Config is user-editable, so a typo must not turn into a busy loop or a broken
+# sleep/arithmetic expression. Invalid values fall back to the built-in defaults.
+valid_pos_int() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$1" -gt 0 ] 2>/dev/null
+}
+valid_nonneg_int() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    return 0
 }
 
 load_config() {
@@ -75,6 +96,23 @@ load_config() {
         # shellcheck disable=SC1090
         . "$CONF_FILE"
     fi
+    valid_pos_int "$INTERVAL" || INTERVAL=5
+    valid_pos_int "$POLL_INTERVAL" || POLL_INTERVAL=5
+    valid_pos_int "$POLL_INTERVAL_ACTIVE" || POLL_INTERVAL_ACTIVE=3
+    valid_pos_int "$POLL_FULL_INTERVAL" || POLL_FULL_INTERVAL=10
+    valid_pos_int "$IFACE_WATCH" || IFACE_WATCH=1
+    valid_pos_int "$SUPERVISOR_INTERVAL" || SUPERVISOR_INTERVAL=5
+    valid_nonneg_int "$CHECK_INTERVAL" || CHECK_INTERVAL=10
+    valid_nonneg_int "$SETTLE" || SETTLE=1
+    valid_nonneg_int "$EVENT_WAIT" || EVENT_WAIT=3
+    valid_nonneg_int "$DUMPSYS_TIMEOUT" || DUMPSYS_TIMEOUT=5
+    valid_nonneg_int "$LOG_MAX_BYTES" || LOG_MAX_BYTES=262144
+    case "$DNS_MODE" in off|opportunistic|hostname) ;; *) DNS_MODE=off ;; esac
+    case "$LOG" in true|false) ;; *) LOG=true ;; esac
+    case "$DRY_RUN" in true|false) ;; *) DRY_RUN=false ;; esac
+    case "$EVENT_MODE" in true|false) ;; *) EVENT_MODE=true ;; esac
+    case "$AUTO_START" in true|false) ;; *) AUTO_START=true ;; esac
+    case "$RESTORE_ON_EXIT" in true|false) ;; *) RESTORE_ON_EXIT=true ;; esac
 }
 
 settings_get() {
@@ -96,6 +134,17 @@ settings_put() {
     return 1
 }
 
+# Run `dumpsys connectivity` with a bounded wait when `timeout` is available.
+# A hung dumpsys would otherwise block the safety loop indefinitely.
+run_dumpsys() {
+    if [ "${DUMPSYS_TIMEOUT:-0}" -gt 0 ] 2>/dev/null \
+        && command -v "$TIMEOUT_BIN" >/dev/null 2>&1; then
+        "$TIMEOUT_BIN" "$DUMPSYS_TIMEOUT" "$DUMPSYS_BIN" connectivity 2>/dev/null
+    else
+        "$DUMPSYS_BIN" connectivity 2>/dev/null
+    fi
+}
+
 # Names of interfaces that only exist while a VpnService tunnel is up.
 vpn_iface_name() {
     case "$1" in
@@ -113,7 +162,7 @@ vpn_iface_name() {
 #   - a "NetworkAgentInfo [VPN" block or a "type: VPN" line is present.
 # The bare word "VPN" is never grepped, because every network prints "NOT_VPN"
 # among its capabilities.
-is_vpn_active() { vpn_active "$1"; }
+is_vpn_active() { vpn_active full; }
 
 # $1 = fast | full. The "full" check also runs `dumpsys connectivity`, which on a
 # real device can take several seconds. Detection of a proven-up interface (the
@@ -138,12 +187,15 @@ vpn_active() {
         done
     fi
 
-    # 1b) /proc/net/dev: same signal, works even if /sys is restricted.
+    # 1b) /proc/net/dev: same signal, works even if /sys is restricted. Header
+    #     lines have no colon and must not count as an interface.
     if [ -r "$NETDEV_FILE" ]; then
         while read -r dev; do
+            case "$dev" in *:*) ;; *) continue ;; esac
             dev="${dev%%:*}"
             dev="${dev##* }"
-            [ -n "$dev" ] && iface_seen=1
+            [ -n "$dev" ] || continue
+            iface_seen=1
             if vpn_iface_name "$dev"; then
                 LAST_TRANSPORTS="netdev $dev"
                 return 0
@@ -158,7 +210,7 @@ vpn_active() {
         return 1
     fi
 
-    dump="$("$DUMPSYS_BIN" connectivity 2>/dev/null)"
+    dump="$(run_dumpsys)"
 
     # 2) every "Transports:" field, one per line; VPN is an '&'-separated token.
     transports="$(printf '%s\n' "$dump" \
@@ -191,10 +243,11 @@ vpn_active() {
 }
 
 save_state() {
+    local tmp="${STATE_FILE}.tmp.$$"
     {
         echo "mode=$(settings_get global private_dns_mode)"
         echo "specifier=$(settings_get global private_dns_specifier)"
-    } > "$STATE_FILE"
+    } > "$tmp" 2>/dev/null && mv -f "$tmp" "$STATE_FILE" 2>/dev/null || rm -f "$tmp"
 }
 
 # Durable "this module is holding Private DNS off" marker, kept inside the state
@@ -202,10 +255,12 @@ save_state() {
 # deleted on every watcher restart and can be lost to a crash, and without either
 # signal the disconnect path would never put Private DNS back.
 state_mark_managed() {
+    local tmp="${STATE_FILE}.tmp.$$"
     [ -f "$STATE_FILE" ] || return 0
     grep -q '^mode=' "$STATE_FILE" 2>/dev/null || return 0
     grep -q '^managed=' "$STATE_FILE" 2>/dev/null && return 0
-    echo "managed=1" >> "$STATE_FILE"
+    { cat "$STATE_FILE"; echo "managed=1"; } > "$tmp" 2>/dev/null \
+        && mv -f "$tmp" "$STATE_FILE" 2>/dev/null || rm -f "$tmp"
 }
 
 state_is_managed() {
@@ -213,26 +268,28 @@ state_is_managed() {
 }
 
 state_clear_managed() {
+    local tmp="${STATE_FILE}.tmp.$$"
     [ -f "$STATE_FILE" ] || return 0
-    grep -v '^managed=' "$STATE_FILE" > "$STATE_FILE.tmp" 2>/dev/null \
-        && mv "$STATE_FILE.tmp" "$STATE_FILE"
+    grep -v '^managed=' "$STATE_FILE" > "$tmp" 2>/dev/null \
+        && mv -f "$tmp" "$STATE_FILE" 2>/dev/null || rm -f "$tmp"
 }
 
-# Only overwrite the saved state while Private DNS is actually enabled, so the
-# user's real preference survives across VPN connect/disconnect cycles. Logs only
-# when the value changes.
+# Save the user's real preference whenever the module is not currently holding
+# Private DNS off. Both the flag and the durable marker mean "we hold it off", so
+# the saved preference must not be overwritten then. When the user themselves
+# turns Private DNS off between VPN sessions, that off must be saved and restored
+# too -- otherwise a stale hostname preference would switch it back on later.
 save_state_if_enabled() {
     local mode old
-    mode="$(settings_get global private_dns_mode)"
-    if [ "$mode" = "hostname" ] || [ "$mode" = "opportunistic" ]; then
-        old="$(grep -m1 '^mode=' "$STATE_FILE" 2>/dev/null | cut -d= -f2)"
-        save_state
-        [ "$old" = "$mode" ] || log_msg "Saved Private DNS state: mode=$mode"
+    if [ -f "$FLAG_FILE" ]; then
+        state_mark_managed
+        return 0
     fi
-    # Refresh the managed marker so a disconnect is always able to restore, even
-    # if the flag file was lost. Only meaningful once we actually hold the setting
-    # off, i.e. while the flag is set.
-    [ -f "$FLAG_FILE" ] && state_mark_managed
+    state_is_managed && return 0
+    mode="$(settings_get global private_dns_mode)"
+    old="$(grep -m1 '^mode=' "$STATE_FILE" 2>/dev/null | cut -d= -f2)"
+    save_state
+    [ "$old" = "$mode" ] || log_msg "Saved Private DNS state: mode=$mode"
 }
 
 disable_dns() {
@@ -261,8 +318,11 @@ restore_dns() {
     specifier=""
     # shellcheck disable=SC1090
     . "$STATE_FILE"
-    [ -n "$mode" ] || mode="opportunistic"
-    [ "$mode" = "off" ] && mode="opportunistic"
+    [ "$specifier" = null ] && specifier=""
+    case "$mode" in
+        off|opportunistic|hostname) ;;
+        *) mode="opportunistic" ;;
+    esac
 
     if [ "$DRY_RUN" = true ]; then
         log_msg "DRY-RUN: would restore private_dns_mode=$mode specifier=$specifier"
@@ -281,17 +341,71 @@ restore_dns() {
     return 0
 }
 
+# A short-lived lock keeps the event, safety and interface loops from mutating
+# the flag/state and settings at the same time. If it cannot be taken quickly,
+# the caller skips this pass: every path is idempotent and will run again.
+acquire_reconcile_lock() {
+    local n=0
+    while [ "$n" -lt 5 ]; do
+        if mkdir "$RECONCILE_LOCK_DIR" 2>/dev/null; then
+            pid_write "$RECONCILE_LOCK_DIR/pid" "$$"
+            return 0
+        fi
+        if pid_file_alive "$RECONCILE_LOCK_DIR/pid"; then
+            "$SLEEP_BIN" 1
+        elif [ -n "$(pid_file_pid "$RECONCILE_LOCK_DIR/pid")" ]; then
+            rm -rf "$RECONCILE_LOCK_DIR"
+        elif [ "$n" -ge 2 ]; then
+            # Owner created the directory but never wrote its pid.
+            rm -rf "$RECONCILE_LOCK_DIR"
+        else
+            "$SLEEP_BIN" 1
+        fi
+        n=$((n + 1))
+    done
+    return 1
+}
+
+release_reconcile_lock() {
+    rm -rf "$RECONCILE_LOCK_DIR"
+}
+
 # Bring Private DNS in line with the *actual* VPN state. Idempotent: a presence
 # flag records whether this module currently holds the setting disabled, so a
 # missed or duplicated event can never double-toggle. Callers pass a short label
-# for the log ("startup", "event", "poll").
+# for the log ("startup", "event", "poll") and optionally a probe mode.
 reconcile() {
-    local why="$1" force="$2"
+    local why="$1" force="$2" probe="$3"
+    if ! acquire_reconcile_lock; then
+        log_msg "reconcile($why): busy; skipping this pass"
+        return 0
+    fi
+    _reconcile_locked "$why" "$force" "$probe"
+    local rc=$?
+    release_reconcile_lock
+    return $rc
+}
+
+_reconcile_locked() {
+    local why="$1" force="$2" probe="$3" up=0
     date +%s > "$HEARTBEAT_FILE" 2>/dev/null
     # A forced direction comes from a log event, which is authoritative and lets
-    # us skip the live probe entirely (the probe's `dumpsys` is what made the
-    # connect path slow). Timer paths pass no force and keep the full probe.
-    if [ "$force" = up ] || { [ -z "$force" ] && is_vpn_active; }; then
+    # us skip the live probe entirely. Timer paths pass no force; they may ask for
+    # a cheap interface-only probe, but fall back to the full probe whenever we
+    # are holding Private DNS off (a dumpsys-only VPN must still be seen).
+    if [ -z "$force" ] && { [ -f "$FLAG_FILE" ] || state_is_managed; }; then
+        probe=full
+    fi
+    if [ "$force" = up ]; then
+        up=1
+    elif [ -z "$force" ]; then
+        if [ "$probe" = fast ]; then
+            if vpn_active fast; then up=1; fi
+        else
+            if is_vpn_active; then up=1; fi
+        fi
+    fi
+    if [ "$up" = 1 ]; then
         # The flag means "this module is currently holding Private DNS off". Do
         # not trust it blindly: the user or the ROM can re-enable Private DNS
         # while the VPN stays up (that is exactly the "still doesn't turn off"
@@ -307,8 +421,10 @@ reconcile() {
         # Only record the flag once the write actually took effect. Otherwise the
         # next safety poll retries instead of believing the job is done.
         if disable_dns; then
-            : > "$FLAG_FILE"
-            state_mark_managed
+            if [ "$DRY_RUN" != true ]; then
+                : > "$FLAG_FILE"
+                state_mark_managed
+            fi
         fi
     else
         # Restore when either signal says we are holding the setting off: the flag
@@ -320,13 +436,21 @@ reconcile() {
         # already been delayed by SETTLE in reconcile_event, so it restores as-is.
         if [ -z "$force" ]; then
             "$SLEEP_BIN" 1
-            if is_vpn_active; then
+            if [ "$probe" = fast ]; then
+                vpn_active fast && up=1
+            else
+                is_vpn_active && up=1
+            fi
+            if [ "$up" = 1 ]; then
                 log_msg "VPN still active on recheck ($why; $LAST_TRANSPORTS); keeping Private DNS off"
                 return 0
             fi
         fi
         log_msg "VPN gone ($why; $LAST_TRANSPORTS)"
-        restore_dns && { rm -f "$FLAG_FILE"; state_clear_managed; }
+        if restore_dns && [ "$DRY_RUN" != true ]; then
+            rm -f "$FLAG_FILE"
+            state_clear_managed
+        fi
     fi
 }
 
@@ -403,20 +527,20 @@ event_loop() {
         poll_loop
         return
     }
-    log_msg "Event mode: watching 'logcat -s Vpn' (safety poll every ${POLL_INTERVAL}s, iface watch every ${IFACE_WATCH}s)"
+    log_msg "Event mode: watching 'logcat -s Vpn' (safety poll ${POLL_INTERVAL}s, full ${POLL_FULL_INTERVAL}s, iface watch ${IFACE_WATCH}s)"
 
     ( safety_loop ) >/dev/null 2>&1 &
-    echo "$!" > "$SAFETY_PID_FILE"
+    pid_write "$SAFETY_PID_FILE" "$!"
     # Independent, cheap tunnel watch: keeps the module working even if the log
     # stream never delivers a Vpn line (block-buffered on Android <= 12, or dead).
     ( iface_loop ) >/dev/null 2>&1 &
-    echo "$!" > "$IFACE_PID_FILE"
+    pid_write "$IFACE_PID_FILE" "$!"
 
     # Restart the stream if logcat ever exits (logd restart, toybox hiccup).
     while true; do
         "$LOGCAT_BIN" -s Vpn > "$FIFO_FILE" 2>/dev/null &
         lpid=$!
-        echo "$lpid" > "$LOGCAT_PID_FILE"
+        pid_write "$LOGCAT_PID_FILE" "$lpid"
         while IFS= read -r line; do
             dir="$(vpn_event_dir "$line")"
             if [ -n "$dir" ]; then
@@ -436,19 +560,33 @@ event_loop() {
 # leave the module stuck. Logs nothing unless the state actually changes. It
 # exits by itself once the watcher tears the fifo down.
 safety_loop() {
-    local wait
+    local wait ticks every probe
+    # Idle polls are cheap interface scans; a full dumpsys runs only every
+    # POLL_FULL_INTERVAL seconds. That keeps the module always ready without
+    # paying for a slow `dumpsys connectivity` every few seconds forever.
+    every=$((POLL_FULL_INTERVAL / POLL_INTERVAL))
+    [ "$every" -lt 1 ] && every=1
+    ticks=0
     while [ -p "$FIFO_FILE" ]; do
-        # While we are holding Private DNS off (flag set) poll fast, so the restore
-        # on disconnect happens quickly even if the log event was missed; otherwise
-        # stay slow to cost nothing.
-        if [ -f "$FLAG_FILE" ]; then
+        # While holding Private DNS off, poll fast and fully: the restore must be
+        # quick even if the log event was missed, and a dumpsys-only VPN must be
+        # seen. Otherwise stay cheap.
+        if [ -f "$FLAG_FILE" ] || state_is_managed; then
             wait="$POLL_INTERVAL_ACTIVE"
+            probe=full
+            ticks=0
         else
             wait="$POLL_INTERVAL"
+            probe=fast
+            ticks=$((ticks + 1))
+            if [ "$ticks" -ge "$every" ]; then
+                probe=full
+                ticks=0
+            fi
         fi
         "$SLEEP_BIN" "$wait"
         [ -p "$FIFO_FILE" ] || break
-        reconcile "safety"
+        reconcile "safety" "" "$probe"
     done
 }
 
@@ -472,8 +610,13 @@ iface_loop() {
     done
 }
 
-# Plain timer watcher, used when EVENT_MODE=false.
+# Plain timer watcher, used when EVENT_MODE=false. It still runs the cheap
+# interface watch: a tunnel appearing should not wait for the next timer tick.
 poll_loop() {
+    rm -f "$FIFO_FILE"
+    "$MKFIFO_BIN" "$FIFO_FILE" 2>/dev/null
+    ( iface_loop ) >/dev/null 2>&1 &
+    pid_write "$IFACE_PID_FILE" "$!"
     while true; do
         reconcile "poll"
         "$SLEEP_BIN" "$INTERVAL"
@@ -504,8 +647,8 @@ watch_main() {
 start_watcher() {
     stop_watcher
     ( watch_main ) >/dev/null 2>&1 &
-    echo "$!" > "$PID_FILE"
-    log_msg "Watcher started (pid=$(cat "$PID_FILE" 2>/dev/null), event_mode=$EVENT_MODE)"
+    pid_write "$PID_FILE" "$!"
+    log_msg "Watcher started (pid=$(pid_file_pid "$PID_FILE"), event_mode=$EVENT_MODE)"
 }
 
 # Run the supervisor loop itself. Called by the detached daemon below (and, in
@@ -514,17 +657,22 @@ daemon_main() {
     # Single-instance guard: two daemons would both poll and fight. mkdir is
     # atomic even on /data/adb, unlike a plain [ -f ] test-then-create over NFS-ish
     # or FUSE-backed storage. A lock left by a crashed daemon is reclaimed when the
-    # recorded pid is not alive.
+    # recorded pid is not alive. The owner writes its pid immediately, and a
+    # contender gives it a moment to do so before declaring the lock stale.
+    local n=0
     if ! mkdir "$SUP_LOCK_DIR" 2>/dev/null; then
-        if pid_alive "$(cat "$SUP_LOCK_DIR/pid" 2>/dev/null)"; then
-            return 0
-        fi
+        pid_file_alive "$SUP_LOCK_DIR/pid" && return 0
+        while [ -z "$(pid_file_pid "$SUP_LOCK_DIR/pid")" ] && [ "$n" -lt 2 ]; do
+            "$SLEEP_BIN" 1
+            n=$((n + 1))
+        done
+        pid_file_alive "$SUP_LOCK_DIR/pid" && return 0
         rm -rf "$SUP_LOCK_DIR"
         mkdir "$SUP_LOCK_DIR" 2>/dev/null || return 0
     fi
-    echo "$$" > "$SUP_LOCK_DIR/pid"
+    pid_write "$SUP_LOCK_DIR/pid" "$$"
     load_config
-    echo "$$" > "$SUP_PID_FILE"
+    pid_write "$SUP_PID_FILE" "$$"
     start_watcher
     supervise_watcher
     rm -rf "$SUP_LOCK_DIR"
@@ -547,7 +695,7 @@ start_daemon() {
         # setsid or a detached shell is not usable here (e.g. toybox without
         # setsid): fall back to a plain backgrounded subshell.
         ( daemon_main ) >/dev/null 2>&1 &
-        echo "$!" > "$SUP_PID_FILE"
+        pid_write "$SUP_PID_FILE" "$!"
         "$SLEEP_BIN" 1
     fi
 }
@@ -561,11 +709,43 @@ pid_alive() {
     return 0
 }
 
+# Field 22 of /proc/<pid>/stat is the process start time. Storing it next to the
+# pid protects against PID reuse: a stale pid file (for example from before a
+# reboot) can no longer match, and be killed as, an unrelated process.
+proc_starttime() {
+    awk '{print $22}' "/proc/$1/stat" 2>/dev/null
+}
+
+pid_write() {
+    local st
+    st="$(proc_starttime "$2")"
+    echo "${2}${st:+ $st}" > "$1" 2>/dev/null
+}
+
+pid_file_pid() {
+    local pid=""
+    [ -r "$1" ] && read -r pid _ < "$1"
+    echo "${pid:-}"
+}
+
+pid_file_alive() {
+    local pid st cur
+    pid=""
+    st=""
+    [ -r "$1" ] && read -r pid st _ < "$1"
+    pid_alive "$pid" || return 1
+    if [ -n "$st" ]; then
+        cur="$(proc_starttime "$pid")"
+        [ -n "$cur" ] && [ "$cur" != "$st" ] && return 1
+    fi
+    return 0
+}
+
 # True when either the supervisor or the watcher is alive. Used to decide
 # whether the daemon still needs to be (re)started.
 pgrep_watcher() {
-    pid_alive "$(cat "$SUP_PID_FILE" 2>/dev/null)" && return 0
-    pid_alive "$(cat "$PID_FILE" 2>/dev/null)" && return 0
+    pid_file_alive "$SUP_PID_FILE" && return 0
+    pid_file_alive "$PID_FILE" && return 0
     return 1
 }
 
@@ -584,38 +764,39 @@ ensure_watcher() {
 # module toggling DNS forever.
 stop_watcher() {
     local pid
-    if [ -f "$LOGCAT_PID_FILE" ]; then
-        pid="$(cat "$LOGCAT_PID_FILE" 2>/dev/null)"
+    if pid_file_alive "$LOGCAT_PID_FILE"; then
+        pid="$(pid_file_pid "$LOGCAT_PID_FILE")"
         [ -n "$pid" ] && kill "$pid" 2>/dev/null
-        rm -f "$LOGCAT_PID_FILE"
     fi
-    if [ -f "$SAFETY_PID_FILE" ]; then
-        pid="$(cat "$SAFETY_PID_FILE" 2>/dev/null)"
+    rm -f "$LOGCAT_PID_FILE"
+    if pid_file_alive "$SAFETY_PID_FILE"; then
+        pid="$(pid_file_pid "$SAFETY_PID_FILE")"
         [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null
-        rm -f "$SAFETY_PID_FILE"
     fi
-    if [ -f "$IFACE_PID_FILE" ]; then
-        pid="$(cat "$IFACE_PID_FILE" 2>/dev/null)"
+    rm -f "$SAFETY_PID_FILE"
+    if pid_file_alive "$IFACE_PID_FILE"; then
+        pid="$(pid_file_pid "$IFACE_PID_FILE")"
         [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null
-        rm -f "$IFACE_PID_FILE"
     fi
-    if [ -f "$PID_FILE" ]; then
-        pid="$(cat "$PID_FILE" 2>/dev/null)"
+    rm -f "$IFACE_PID_FILE"
+    if pid_file_alive "$PID_FILE"; then
+        pid="$(pid_file_pid "$PID_FILE")"
         [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null
-        rm -f "$PID_FILE"
     fi
+    rm -f "$PID_FILE"
     rm -f "$FIFO_FILE" "$HEARTBEAT_FILE"
+    rm -rf "$RECONCILE_LOCK_DIR"
 }
 
 # Stop the whole daemon: the supervisor loop as well as the watcher it owns.
 # Used by uninstall so nothing keeps toggling DNS after the module is gone.
 stop_daemon() {
     local pid
-    if [ -f "$SUP_PID_FILE" ]; then
-        pid="$(cat "$SUP_PID_FILE" 2>/dev/null)"
+    if pid_file_alive "$SUP_PID_FILE"; then
+        pid="$(pid_file_pid "$SUP_PID_FILE")"
         [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null
-        rm -f "$SUP_PID_FILE"
     fi
+    rm -f "$SUP_PID_FILE"
     rm -rf "$SUP_LOCK_DIR"
     stop_watcher
 }
@@ -629,6 +810,19 @@ supervise_watcher() {
     while :; do
         if [ ! -d "$MODDIR" ] || [ -f "$MODDIR/remove" ] || [ -f "$MODDIR/disable" ]; then
             log_msg "Supervisor: module disabled/removed; stopping"
+            # Uninstall.sh restores on removal, but a plain Magisk "disable" does
+            # not run it. Restore here so disabling the module never leaves
+            # Private DNS stuck off.
+            if [ "$RESTORE_ON_EXIT" = true ] \
+                && { [ -f "$FLAG_FILE" ] || state_is_managed; }; then
+                reconcile "disable" down
+                # If the lock was busy, reconcile skipped without restoring.
+                # We are stopping anyway, so make one final direct attempt.
+                if [ "$DRY_RUN" != true ] \
+                    && { [ -f "$FLAG_FILE" ] || state_is_managed; }; then
+                    restore_dns && { rm -f "$FLAG_FILE"; state_clear_managed; }
+                fi
+            fi
             stop_watcher
             rm -f "$SUP_PID_FILE"
             return 0
@@ -640,8 +834,8 @@ supervise_watcher() {
             case "$hb" in ''|*[!0-9]*) hb=0 ;; esac
             [ $((now - hb)) -lt "$((POLL_INTERVAL * 3 + 60))" ] && stale=0
         fi
-        pid="$(cat "$PID_FILE" 2>/dev/null)"
-        if ! pid_alive "$pid" || [ "$stale" = 1 ]; then
+        pid="$(pid_file_pid "$PID_FILE")"
+        if ! pid_file_alive "$PID_FILE" || [ "$stale" = 1 ]; then
             log_msg "Supervisor: watcher ${pid:-absent} gone or stale; restarting"
             start_watcher
         fi
@@ -655,24 +849,26 @@ diag_dump() {
     local netdev_vpn="" dev pid
     if [ -r "$NETDEV_FILE" ]; then
         while read -r dev; do
+            case "$dev" in *:*) ;; *) continue ;; esac
             dev="${dev%%:*}"; dev="${dev##* }"
+            [ -n "$dev" ] || continue
             vpn_iface_name "$dev" && netdev_vpn="$netdev_vpn$dev "
         done < "$NETDEV_FILE"
     fi
-    pid="$(cat "$PID_FILE" 2>/dev/null)"
-    echo "settings binary : $SETTINGS_BIN [$([ -x "$SETTINGS_BIN" ] && echo ok || echo missing)]"
+    pid="$(pid_file_pid "$PID_FILE")"
+    echo "settings binary : $SETTINGS_BIN [$(command -v "$SETTINGS_BIN" >/dev/null 2>&1 && echo ok || echo missing)]"
     echo "private_dns_mode: $(settings_get global private_dns_mode)"
     echo "specifier       : $(settings_get global private_dns_specifier)"
-    echo "supervisor      : $(cat "$SUP_PID_FILE" 2>/dev/null || echo none) $(pid_alive "$(cat "$SUP_PID_FILE" 2>/dev/null)" && echo alive || echo dead)"
-    echo "watcher         : ${pid:-none} $(pid_alive "$pid" && echo alive || echo dead)"
-    echo "iface watch     : $(cat "$IFACE_PID_FILE" 2>/dev/null || echo none) $(pid_alive "$(cat "$IFACE_PID_FILE" 2>/dev/null)" && echo alive || echo dead)"
+    echo "supervisor      : $([ -f "$SUP_PID_FILE" ] && pid_file_pid "$SUP_PID_FILE" || echo none) $(pid_file_alive "$SUP_PID_FILE" && echo alive || echo dead)"
+    echo "watcher         : ${pid:-none} $(pid_file_alive "$PID_FILE" && echo alive || echo dead)"
+    echo "iface watch     : $([ -f "$IFACE_PID_FILE" ] && pid_file_pid "$IFACE_PID_FILE" || echo none) $(pid_file_alive "$IFACE_PID_FILE" && echo alive || echo dead)"
     echo "state flag      : $([ -f "$FLAG_FILE" ] && echo set || echo unset)"
     if [ -f "$HEARTBEAT_FILE" ]; then
         echo "heartbeat       : $(cat "$HEARTBEAT_FILE" 2>/dev/null) (now $(date +%s))"
     fi
     echo "sysfs net       : $(ls "$SYSFS_NET" 2>/dev/null | tr '\n' ' ')"
     echo "netdev vpn iface: ${netdev_vpn:-none}"
-    echo "dumpsys VPN     : $("$DUMPSYS_BIN" connectivity 2>/dev/null \
+    echo "dumpsys VPN     : $(run_dumpsys \
         | grep -E 'Transports:|NetworkAgentInfo \[VPN|type: VPN' | head -n 8 | tr '\n' '|')"
 }
 
@@ -688,20 +884,28 @@ run_once() {
     # A tap repairs the background watcher, so future connect/disconnect cycles are
     # handled automatically even after the watcher died for any reason.
     ensure_watcher
+    if ! acquire_reconcile_lock; then
+        echo "Action: busy (another reconcile is running); try again"
+        return 1
+    fi
     if is_vpn_active; then
         echo "VPN: ACTIVE (${LAST_TRANSPORTS})"
         if disable_dns; then
-            : > "$FLAG_FILE"
-            state_mark_managed
+            if [ "$DRY_RUN" != true ]; then
+                : > "$FLAG_FILE"
+                state_mark_managed
+            fi
             echo "Action: private_dns_mode -> $(settings_get global private_dns_mode)"
         else
             echo "Action: FAILED to change Private DNS (see $LOG_FILE)"
         fi
     else
         echo "VPN: INACTIVE (${LAST_TRANSPORTS})"
-        restore_dns
-        rm -f "$FLAG_FILE"
-        state_clear_managed
+        if restore_dns && [ "$DRY_RUN" != true ]; then
+            rm -f "$FLAG_FILE"
+            state_clear_managed
+        fi
         echo "Action: private_dns_mode = $(settings_get global private_dns_mode)"
     fi
+    release_reconcile_lock
 }

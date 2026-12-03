@@ -1,7 +1,10 @@
 #!/system/bin/sh
 # Magisk late_start service: waits for boot, then runs the Private DNS watcher.
 
-MODDIR=${0%/*}
+case "$0" in
+    */*) MODDIR=${0%/*} ;;
+    *)   MODDIR=$(pwd) ;;
+esac
 [ -n "$MODDIR" ] || MODDIR=/data/adb/modules/private_dns_auto_toggle
 
 # shellcheck disable=SC1091
@@ -26,12 +29,11 @@ done
 # Extra settle time for ConnectivityService to report the first default network.
 sleep "$CHECK_INTERVAL"
 
-if [ -x "$SETTINGS_BIN" ]; then
+if command -v "$SETTINGS_BIN" >/dev/null 2>&1; then
     log_msg "Startup: settings=$SETTINGS_BIN private_dns_mode=$(settings_get global private_dns_mode) specifier=$(settings_get global private_dns_specifier)"
 else
     log_msg "ERROR: 'settings' binary not found at $SETTINGS_BIN; cannot toggle Private DNS"
 fi
-log_diag
 
 if [ "$AUTO_START" = true ]; then
     # Launch the watcher+supervisor as a detached daemon and return. A plain child
@@ -44,3 +46,5 @@ if [ "$AUTO_START" = true ]; then
 else
     log_msg "AUTO_START=false -> watcher not started (use the action button)"
 fi
+# Diagnostics last: a slow dumpsys must not delay the daemon start.
+log_diag
